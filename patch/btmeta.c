@@ -22,9 +22,10 @@ static struct {
     unsigned key, at; /* fnv of the last record without its position, 0 none; when it went */
     int sec, playing; /* the position it gave, and whether it was playing */
     unsigned seek_track, seek_at, seek_count; /* track key at a seek, 0 none */
-    int seek_to, seek_pending, seek_paused, seek_from, resuming;
+    int seek_to, seek_pending, seek_paused, seek_from, seek_reset, resuming;
     unsigned resumed_at;
     char device[16]; /* the last device's hide_key, "" to read its setting again */
+    int visible;     /* the last published record contains real tags */
     int hide;        /* that device's Hide Track Info for the record */
 } bm;
 
@@ -115,6 +116,8 @@ void btmeta_seek(int target) {
     bm.seek_count = n;
     bm.seek_paused = mclGetPlayStatus() == 3;
     bm.resuming = 0;
+    bm.seek_reset = bm.settling || !bm.observed || bm.seek_track != bm.last_track ||
+                    (n == bm.last_count && at != bm.last_at);
     int total;
     if (bm.seek_paused && player_playtime_and_length(&bm.seek_from, &total) < 0) bm.seek_from = -1;
     bm.seek_to = target;
@@ -135,6 +138,10 @@ static void bm_field(char *out, const char *in) {
 void btmeta_poll(void) {
     static unsigned next;
     if (!(g_bluetoothflag || bt_linkstatus)) {
+        /* A new BlueZ owner registers from disk before the next connection poll.
+         * Replace public tags once. On failure retry on the next UI pass. */
+        static char off[] = "status=Stopped\ntitle=Q2 Pod\n";
+        if (bm.visible && blob_io(RECORD, RECORD ".tmp", off, sizeof off - 1, 1)) bm.visible = 0;
         bm.key = 0;
         bm.observed = bm.settling = bm.last_total = bm.published_total = 0;
         bm.seek_pending = 0;
@@ -186,8 +193,13 @@ void btmeta_poll(void) {
             bm.resuming = 1;
             bm.resumed_at = t;
         }
-        /* A paused seek can precede the new song's first clock. Its arrival is not Play. */
-        if (valid && (bm.seek_from < 0 || (bm.settling && status == 3))) bm.seek_from = sec;
+        /* After a skip the first zero belongs to the new song, even if Play or
+         * reconnect came first. A nonzero advance can be a Play/Pause between polls. */
+        if (valid && bm.seek_reset && !sec) {
+            bm.seek_from = 0;
+            bm.seek_reset = 0;
+        }
+        if (valid && bm.seek_from < 0) bm.seek_from = sec;
         if ((valid && sec != bm.seek_from) || status == 1 ||
             (bm.resuming && t - bm.resumed_at >= 2000))
             bm.seek_paused = 0;
@@ -244,6 +256,7 @@ void btmeta_poll(void) {
     }
     bm.changed = 0;
     if (duration) bm.published_total = duration;
+    bm.visible = !bm.hide;
     bm.key = key;
     bm.settling = hold;
     bm.seek_pending = 0;

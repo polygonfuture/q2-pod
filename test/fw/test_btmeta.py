@@ -10,6 +10,7 @@ from test_headset import links, status_callback, stock_status  # noqa: F401
 from test_onlinematch import Queue, records  # noqa: F401  the play queue and its songs
 
 FILE = '/tmp/q2-bt/nowplaying'
+OFF = b'status=Stopped\ntitle=Q2 Pod\n'
 PLAYING, PAUSED = 2, 3  # mclGetPlayStatus
 ARTIST = 'Tran' + 'é' * 97  # 'Tran' and 100 é cut at 199 bytes, then back to a whole character
 
@@ -73,7 +74,7 @@ def test_the_record_is_written_whole_on_a_change(fw, mcl, records, stale):
     mcl.pos = 1
     assert look(sec=60, total=0) == record('Playing', 0, 19000, title='02 Moment.flac', track=2).replace(b'200000', b'0')  # no title: the file's name
     bt.value = 0
-    assert look() is None
+    assert look() == OFF
     bt.value = 1
     assert look(sec=0, total=200) == record('Playing', 0, 19500, title='02 Moment.flac', track=2)  # written again on Bluetooth's return
 
@@ -151,12 +152,12 @@ def test_the_record_is_written_whole_on_a_change(fw, mcl, records, stale):
     seek(42)
     assert b'position=42000\n' in look()
     bt.value = 0
-    assert look() is None
+    assert look() == OFF
     bt.value = 1
     changed()
     assert b'position=42000\n' in look(ms=0)
     bt.value = 0
-    assert look(status=PLAYING, sec=51) is None
+    assert look(status=PLAYING, sec=51) == OFF
     assert look(status=PAUSED, sec=52) is None
     bt.value = 1
     changed()
@@ -392,6 +393,53 @@ def test_skip_while_the_previous_clock_is_still_visible(fw, mcl, records, hidden
         assert b'duration=0\ntrack=2\nposition=42000\n' in r.poll()
         sec, total = 0, 293
         assert b'duration=293000\ntrack=2\nposition=42000\n' in r.poll()
+
+
+def test_power_off_replaces_visible_record_once_and_retries(fw):
+    r = Receiver(fw)
+    links(fw, (3, HOME))
+    fw.fn('btmeta_poll', None)()
+    assert named(r.files.files[FILE])
+    fw.var('g_bluetoothflag', C.c_ubyte).value = 0
+    fw.fn('btmeta_refresh', None)()
+    r.files.fail_rename = True
+    fw.fn('btmeta_poll', None)()
+    assert named(r.files.files[FILE])
+    r.files.fail_rename = False
+    assert r.poll() == OFF
+    assert r.poll() is None
+
+
+@pytest.mark.parametrize('action', ['resume', 'reconnect', 'quick', 'offline'])
+def test_paused_seek_before_the_first_clock_after_a_skip(fw, mcl, records, action):
+    r = Receiver(fw)
+    links(fw, (3, HOME))
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/A.flac'), records.song(b'/mnt/mmc/B.flac')])
+    sec, total, status = 70, 200, PAUSED
+    fw.mock('mclGetPlayStatus', lambda *_: status)
+    fw.mock('player_playtime_and_length', lambda s, t, *_: C.memmove(s, struct.pack('<i', sec), 4) and
+            C.memmove(t, struct.pack('<i', total), 4) and 0)
+    assert r.poll()
+    mcl.pos = 1
+    r.track_starts()
+    assert b'position=0\n' in r.poll()
+    bt = fw.var('g_bluetoothflag', C.c_ubyte)
+    if action == 'offline':
+        bt.value = 0
+        assert r.poll() == OFF
+    fw.fn('btmeta_seek', None, C.c_int)(42)
+    if action != 'offline':
+        assert b'position=42000\n' in r.poll()
+    if action == 'reconnect':
+        bt.value = 0
+        assert r.poll() == OFF
+    bt.value = 1
+    status = PLAYING if action == 'resume' else PAUSED
+    sec, total = (53 if action == 'quick' else 0), 293
+    expected = 53 if action == 'quick' else 42
+    assert f'position={expected}000\n'.encode() in r.poll()
+    sec = 57
+    assert b'position=57000\n' in r.poll()
 
 
 def bluetooth_page(fw):

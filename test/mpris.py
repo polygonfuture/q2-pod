@@ -107,6 +107,22 @@ def main():
                     record(path, 'Paused', position, hidden=True)
                     props = event(fake, 'change')
                     assert props['Position'] == position * 1000 and 'Metadata' not in props
+                # Power off with the last receiver visible. A returning BlueZ owner
+                # must register the neutral record even before another link poll.
+                record(path, title=b'Previous')
+                assert event(fake, 'change')['Metadata']['xesam:title'] == 'Previous'
+                fake.kill(); fake.wait()
+                tmp = path.with_suffix('.tmp')
+                tmp.write_bytes(b'status=Stopped\ntitle=Q2 Pod\n')
+                tmp.replace(path)
+                fake = subprocess.Popen([sys.executable, '-c', FAKE], env=env,
+                                        stdout=subprocess.PIPE, bufsize=0)
+                event(fake, 'ready')
+                props = event(fake, 'register')
+                meta = props['Metadata']
+                assert props['PlaybackStatus'] == 'Stopped' and meta['xesam:title'] == 'Q2 Pod'
+                assert not any(meta['xesam:artist']) and not meta['xesam:album']
+                assert not meta['mpris:length'] and not meta['xesam:trackNumber']
                 helper.terminate()
                 event(fake, 'unregister')
                 assert helper.wait(timeout=3) == 0
