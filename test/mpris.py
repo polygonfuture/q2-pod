@@ -98,8 +98,16 @@ def main():
                 props = event(fake, 'register')
                 assert props['PlaybackStatus'] == 'Paused' and props['Position'] == 3000000
                 # A saved privacy change can precede a failed masked write.
+                tmp = path.with_suffix('.tmp')
+                tmp.touch()
+                tmp.unlink()
+                assert not select.select([fake.stdout], [], [], .1)[0]
                 path.unlink()
                 props = event(fake, 'change')
+                assert props['PlaybackStatus'] == 'Stopped' and props['Position'] == 0
+                tmp.touch()
+                tmp.unlink()
+                assert not select.select([fake.stdout], [], [], .1)[0]
                 assert props['Metadata']['xesam:title'] == 'Q2 Pod'
                 assert not any(props['Metadata']['xesam:artist'])
                 fake.kill(); fake.wait()

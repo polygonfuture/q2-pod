@@ -1121,7 +1121,11 @@ Both AVRCP control and Now Playing browsing requests read the BlueZ player regis
 - **Position notifications.** Each subscription keeps one pending GLib timeout in `bluetoothd`. A failed send retries after 200 ms, then every five seconds. A new player event advances even a pending retry to 50 ms. Further events coalesce until that check runs. Otherwise it checks at the requested interval or track end with a 60-second backstop. Delivery consumes the subscription. Disconnect cancels the timeout.
 - ponytail: Now Playing returns the current song even for a different item ID. Supporting other queue entries needs a mapping from browsing IDs to queue entries.
 
-ponytail: after three helper exits track information waits for the next demo run; a registration that fails waits for the next record or BlueZ event, with no timed retry.
+The helper asks Linux for SIGTERM if its supervising shell dies. It ignores discarded staging files and rereads the published record on an inotify queue overflow.
+
+ponytail: after three helper exits track information waits for the next demo run. A registration that fails waits for the next record or BlueZ event, with no timed retry.
+
+ponytail: withdrawing visible tags can briefly show stopped at zero until the hidden record arrives. A new helper with no record waits to register. If the power-off replacement fails, the UI tries to remove the record. If both operations fail during power-off or an automatic receiver change, the last public tags can remain available until the next successful update. Preventing that would need a way to revoke them independently of the record.
 
 ## Clock
 

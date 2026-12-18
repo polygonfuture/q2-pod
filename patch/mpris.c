@@ -88,6 +88,14 @@ dbus_bool_t dbus_message_iter_append_basic(DBusMessageIter *, int, const void *)
 #ifdef __mips__ /* the Q2 build: no MIPS sysroot, so libc is declared here, as video.c's */
 int open(const char *, int, ...), close(int), read(int, void *, unsigned);
 int inotify_init1(int), inotify_add_watch(int, const char *, unsigned);
+int prctl(int, ...), getppid(void);
+#define PR_SET_PDEATHSIG 1
+struct inotify_event {
+    int wd;
+    unsigned mask, cookie, len;
+    char name[];
+};
+#define IN_Q_OVERFLOW 0x4000
 int *__errno_location(void);
 #define errno (*__errno_location())
 struct bm_pollfd {
@@ -130,6 +138,7 @@ void *memchr(const void *, int, unsigned);
 #include <poll.h>
 #include <signal.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #define bm_pollfd pollfd
 #endif
 
@@ -150,7 +159,8 @@ void *memchr(const void *, int, unsigned);
 #define dbus_message_new_signal(...) NEED(dbus_message_new_signal(__VA_ARGS__))
 
 #define RECORD_DIR "/tmp/q2-bt"
-#define RECORD_PATH RECORD_DIR "/nowplaying"
+#define RECORD_NAME "nowplaying"
+#define RECORD_PATH RECORD_DIR "/" RECORD_NAME
 #define PLAYER_PATH "/q2pod/player"
 #define PLAYER_IFACE "org.mpris.MediaPlayer2.Player"
 #define BLUEZ "org.bluez"
@@ -438,10 +448,27 @@ static void bm_connect(void) {
     register_pending = bluez_up;
 }
 
+/* Discarding nowplaying.tmp after a failed publish is not a player change. */
+static int record_changed(int fd) {
+    char events[1024] __attribute__((aligned(4)));
+    int n, changed = 0;
+    while ((n = read(fd, events, sizeof events)) > 0) {
+        for (int i = 0; i < n;) {
+            const struct inotify_event *e = (const void *)(events + i);
+            if ((e->mask & IN_Q_OVERFLOW) || (e->len && !strcmp(e->name, RECORD_NAME))) changed = 1;
+            i += sizeof *e + e->len;
+        }
+    }
+    return changed;
+}
+
 int main(void) {
     /* SIGTERM ends the helper at once until there is a player to withdraw (a bus connection's
      * authentication can block). */
     signal(SIGTERM, 0);
+    /* If the waiting shell is killed, don't leave a player behind for the next app.
+     * Check for reparenting to init before the kernel could arm the signal. */
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) || getppid() == 1) return 1;
     int notify_fd = inotify_init1(O_CLOEXEC | O_NONBLOCK), bus_fd;
     if (notify_fd < 0 || inotify_add_watch(notify_fd, RECORD_DIR, IN_MOVED_TO | IN_DELETE) < 0)
         return 1;
@@ -473,9 +500,7 @@ int main(void) {
             break;
         }
         if ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) break;
-        if (fds[0].revents & POLLIN) {
-            char events[1024]; /* each one is a new record renamed into place */
-            while (read(notify_fd, events, sizeof events) > 0) continue;
+        if ((fds[0].revents & POLLIN) && record_changed(notify_fd)) {
             int changed = bm_read();
             if (changed && registered)
                 bm_changed(changed == 2);
