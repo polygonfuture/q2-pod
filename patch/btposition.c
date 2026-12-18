@@ -8,7 +8,7 @@ typedef word (*add_fn)(word, int (*)(byte *), byte *);
 typedef int (*remove_fn)(word);
 
 struct position {
-    byte event, status, reset, end;
+    byte event, status, reset, end; /* event: 1 pending, 2 retry, 3 retry advanced by an event */
     word timer, base, interval, start, length;
 };
 
@@ -59,7 +59,12 @@ static inline __attribute__((always_inline)) word deadline(word now, word length
 __attribute__((section(".change"))) void change(byte *session, word event) {
     struct position *p = (void *)(session + 0x44);
     if (!(session[0x2e] & 32) || event > 5 || !event) return;
-    if (!p->event && !p->reset && !p->end) arm(p, session, 50);
+    /* Advance a retry once per burst. Keep the backoff if this send also fails. */
+    if (p->event == 2) {
+        p->event = 3;
+        arm(p, session, 50);
+    } else if (!p->event && !p->reset && !p->end)
+        arm(p, session, 50);
     if (event == 5)
         p->reset = 1;
     else if (event == 3)
@@ -158,7 +163,7 @@ done:
     return 0;
 retry:
     /* Retry promptly once, then back off until delivery or disconnect. */
-    arm(p, session, p->event == 2 ? 5000 : 200);
+    arm(p, session, p->event >= 2 ? 5000 : 200);
     p->event = 2;
     return 0;
 }

@@ -17,11 +17,14 @@ print('Dev build tag checks passed.')
 def boot_check():
     """S90play's dual boot (build.py BOOT_HOOK) under the host sh, with stand-in programs."""
     import os, subprocess, tempfile, pathlib, shutil, time
-    from build import BOOT_HOOK, WHEEL_LOG_HOOK, LOG_HOOK, TAKEOVER_FLAG, WIFI_OFF, BOOT_GIF, BOOT_GIF_FPS, BOOT_GIF_FRAME_MS, BOOT_GIF_MARGIN_MS, BOOT_PLAY, BOOT_PLAY_GIF, BOOT_GIF_FILE, BOOT_GIF_GIF_MS
+    from build import BOOT_HOOK, MPRIS_RUN, WHEEL_LOG_HOOK, LOG_HOOK, TAKEOVER_FLAG, WIFI_OFF, BOOT_GIF, BOOT_GIF_FPS, BOOT_GIF_FRAME_MS, BOOT_GIF_MARGIN_MS, BOOT_PLAY, BOOT_PLAY_GIF, BOOT_GIF_FILE, BOOT_GIF_GIF_MS
     with tempfile.TemporaryDirectory(prefix='q2-boot-') as tmp:
         r = pathlib.Path(tmp)
         def host(hook):
-            script = hook.decode().replace(' &\n', '\n')
+            # Exercise the supervisor separately below. The rest of this harness runs synchronously.
+            assert hook.count(MPRIS_RUN.encode()) == 1 and b'run_mpris /usr/bin/q2mpris ' in hook
+            script = hook.decode().replace(MPRIS_RUN, '').replace('run_mpris /usr/bin/q2mpris ', '/usr/bin/q2mpris ')
+            script = script.replace(' &\n', '\n')
             for old in ('/mnt/', '/tmp/mmc_add', TAKEOVER_FLAG, '/usr/bin/q2boot', '/usr/bin/ffmpeg', '/dev/fb0', '/usr/bin/q2mpris', '/tmp/q2-bt', '/release/bin/demo', '/proc/mounts', '/tmp/q2-demo.log',
                         '/tmp/q2-scan-file', '/tmp/q2-scan.log', '/tmp/q2-art-file', '/tmp/q2-art.log', '/tmp/rtk_init_success', '/tmp/bt_startup'):
                 script = script.replace(old, f'{r}{old}')
@@ -83,6 +86,20 @@ def boot_check():
                 f's=$(head -n1 {r}/code); [ $(wc -l < {r}/code) -gt 1 ] && sed -i 1d {r}/code; exit $s')  # one status per run, the last repeats
         exe('release/bin/demo', demo)
         mpris, record = r/'mpris', r/'tmp/q2-bt/nowplaying'  # q2mpris beside each demo (build.py MPRIS)
+        # Limit retries and stop the replacement on takeover.
+        worker = r/'usr/bin/q2mpris'
+        exe('usr/bin/q2mpris', f'echo start >> {mpris}; exit 1')
+        subprocess.run(['sh', '-c', MPRIS_RUN + 'run_mpris "$1"', 'sh', worker], timeout=8, check=True)
+        assert mpris.read_text().split() == ['start'] * 3
+        mpris.unlink()
+        exe('usr/bin/q2mpris', f'echo start >> {mpris}; [ -f {r}/once ] || {{ touch {r}/once; exit 1; }}; '
+            f'trap "echo stopped >> {mpris}; exit 0" TERM; echo ready >> {mpris}; while :; do sleep 0.05; done')
+        script_test = MPRIS_RUN + 'run_mpris "$1" & pid=$!\n' + (
+            'for i in $(seq 1 100); do grep -q ready "$2" 2>/dev/null && break; sleep 0.05; done\n'
+            'kill "$pid"; wait "$pid"')
+        subprocess.run(['sh', '-c', script_test, 'sh', worker, mpris], timeout=10)
+        assert mpris.read_text().split() == ['start', 'start', 'ready', 'stopped']
+        mpris.unlink()
         exe('usr/bin/q2mpris', f'echo mpris >> {mpris}; echo old > {record}')
         # Rockbox's card app: its launcher, which power-on's Boot to and a takeover run, and its q2app
         launcher, manifest, target = r/'mnt/mmc/.rockbox/q2-rockbox', r/'mnt/mmc/.rockbox/q2app', r/'mnt/data/boot-target'
@@ -650,7 +667,7 @@ def check_avrcp(daemon):
     w(link + 0x24, channel)
     w(channel + 16, 672 << 16)
     w(session + 0x2c, 32)
-    timers, sent = {}, []
+    timers, sent, delays = {}, [], []
 
     def stub(u, pc, size, _):
         sp = u.reg_read(UC_MIPS_REG_SP)
@@ -667,6 +684,7 @@ def check_avrcp(daemon):
             result = 12
         elif pc == r(0x13749c):
             assert not timers and arg(2) == session
+            delays.append(arg(0))
             timers[arg(0)] = arg(1)
             result = 9
         elif pc == r(0x137604):
@@ -705,8 +723,17 @@ def check_avrcp(daemon):
     call(0x14ed20, session, 2)
     assert call(timers.pop(50), session) == 0
     assert call(timers.pop(200), session) == 0
+    assert 5000 in timers
+    delays.clear()
+    now = 42000
+    call(0x14ed20, session, 3)
+    call(0x14ed20, session, 3)
+    assert delays == [50] and call(timers.pop(50), session) == 0
+    assert call(timers.pop(5000), session) == 0  # no event, keep the backoff
     failing = False
-    assert call(timers.pop(5000), session) == 0 and not timers
+    call(0x14ed20, session, 3)
+    assert call(timers.pop(50), session) == 0 and not timers
+    assert sent[-1] == (7, bytes.fromhex('0019583100000505') + struct.pack('>I', now))
 
 
 def validate_assets(directory):

@@ -69,13 +69,23 @@ static void hide_sync(void) {
     memcpy(bm.device, key, sizeof key);
 }
 
+/* Withdraw the old public record without needing space for a new one. q2mpris
+ * watches for removal too. Force a fresh publish even if the setting fails to save. */
+static int withdraw_visible(void) {
+    if (!bm.visible) return 1;
+    if (unlink(RECORD) && *__errno_location() != 2) return 0; /* ENOENT */
+    bm.visible = 0;
+    bm.key = 0;
+    return 1;
+}
+
 static void hide_text(void *label, int on) { list_toggle(label, tr("Hide Track Info"), on); }
 static int hide_click(void *label, event_t *event) {
     char key[16];
     hide_key(key);
     if (!*key) return 0; /* gone since the row was built */
     int on = !hide_on(key);
-    if (write_int_config(on, "Q2POD", key)) {
+    if ((on && !withdraw_visible()) || write_int_config(on, "Q2POD", key)) {
         toast(tr("Could not save setting"));
         return 0;
     }
@@ -139,9 +149,14 @@ void btmeta_poll(void) {
     static unsigned next;
     if (!(g_bluetoothflag || bt_linkstatus)) {
         /* A new BlueZ owner registers from disk before the next connection poll.
-         * Replace public tags once. On failure retry on the next UI pass. */
+         * Replace public tags once. On failure withdraw them instead. */
         static char off[] = "status=Stopped\ntitle=Q2 Pod\n";
-        if (bm.visible && blob_io(RECORD, RECORD ".tmp", off, sizeof off - 1, 1)) bm.visible = 0;
+        if (bm.visible) {
+            if (blob_io(RECORD, RECORD ".tmp", off, sizeof off - 1, 1))
+                bm.visible = 0;
+            else
+                withdraw_visible();
+        }
         bm.key = 0;
         bm.observed = bm.settling = bm.last_total = bm.published_total = 0;
         bm.seek_pending = 0;
@@ -245,13 +260,17 @@ void btmeta_poll(void) {
     tk_snprintf(text + k, sizeof text - (unsigned)k, "position=%d\nnow=%u\n", sec * 1000,
                 (unsigned)now_ms());
     /* A receiver can change during flush or close. Only rename a current snapshot. */
-    if (!blob_io(0, RECORD ".tmp", text, strlen(text), 1)) return;
+    if (!blob_io(0, RECORD ".tmp", text, strlen(text), 1)) {
+        if (bm.hide) withdraw_visible();
+        return;
+    }
     pthread_mutex_lock(publish_lock);
     int saved =
         !changing && !__atomic_load_n(&refresh, __ATOMIC_ACQUIRE) && !rename(RECORD ".tmp", RECORD);
     pthread_mutex_unlock(publish_lock);
     if (!saved) {
         unlink(RECORD ".tmp");
+        if (bm.hide) withdraw_visible();
         return;
     }
     bm.changed = 0;

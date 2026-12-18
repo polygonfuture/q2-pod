@@ -395,7 +395,7 @@ def test_skip_while_the_previous_clock_is_still_visible(fw, mcl, records, hidden
         assert b'duration=293000\ntrack=2\nposition=42000\n' in r.poll()
 
 
-def test_power_off_replaces_visible_record_once_and_retries(fw):
+def test_power_off_withdraws_visible_record_if_rename_fails(fw):
     r = Receiver(fw)
     links(fw, (3, HOME))
     fw.fn('btmeta_poll', None)()
@@ -404,9 +404,9 @@ def test_power_off_replaces_visible_record_once_and_retries(fw):
     fw.fn('btmeta_refresh', None)()
     r.files.fail_rename = True
     fw.fn('btmeta_poll', None)()
-    assert named(r.files.files[FILE])
+    assert FILE not in r.files.files
     r.files.fail_rename = False
-    assert r.poll() == OFF
+    assert r.poll() is None
     assert r.poll() is None
 
 
@@ -463,7 +463,11 @@ def test_a_track_start_between_two_clicks_does_not_leave_the_wrong_title(fw, hid
     click(ui, item)
     r.track_starts()
     click(ui, item)
-    assert r.poll(ms=1) is None
+    restored = r.poll(ms=1)
+    if hidden:
+        assert restored is None
+    else:
+        assert named(restored)
     assert r.poll() is None
 
 
@@ -487,7 +491,7 @@ def test_the_row_turns_it_on_and_off_for_the_device_connected(fw):
     assert named(r.poll(ms=1))
     fw.mock('write_int_config', lambda *_: -1)  # the switch never says more than was saved
     click(ui, item)
-    assert switch(item) == 'switch_off' and r.poll() is None
+    assert switch(item) == 'switch_off' and named(r.poll())  # restore after failed save
     links(fw)  # gone with the page still open
     fw.mock('write_int_config', write)
     click(ui, item)
@@ -500,3 +504,35 @@ def test_no_row_without_a_connected_device_s_address(fw):
     links(fw, (5, CAR))
     fw.fn('ringnav_btrows', C.c_int, C.c_void_p, C.c_void_p)(win.addr, None)
     assert not any(ui.text(w) == 'Hide Track Info' for w in view.walk())
+
+
+@pytest.mark.parametrize('fault', ['open', 'rename', 'unlink'])
+def test_hide_does_not_leave_a_public_record_on_write_failure(fw, fault):
+    from test_nav_painters import click, switch
+    ui, win, view = bluetooth_page(fw)
+    r = Receiver(fw)
+    links(fw, (3, CAR))
+    poll = fw.fn('btmeta_poll', None)
+    poll()
+    assert named(r.files.files[FILE])
+    fw.mock('write_int_config', lambda v, section, key, *_: r.config.values.update({C.string_at(key): str(v).encode()}) or 0)
+    fw.fn('ringnav_btrows', C.c_int, C.c_void_p, C.c_void_p)(win.addr, None)
+    item = view.children[8]
+    if fault == 'unlink':
+        fw.mock('fw_unlink', lambda *_: -1)
+        r.files.errno()[0] = 13
+        click(ui, item)
+        assert switch(item) == 'switch_off' and named(r.files.files[FILE])
+        return
+    if fault == 'open':
+        fw.mock('fw_fopen', lambda p, m, *a: 0 if C.string_at(p).endswith(b'nowplaying.tmp') else r.files.fopen(p, m, *a))
+    r.files.fail_rename = fault == 'rename'
+    click(ui, item)
+    assert switch(item) == 'switch_on' and FILE not in r.files.files
+    for _ in range(16):
+        r.now += 250
+        poll()
+        assert FILE not in r.files.files
+    fw.mock('fw_fopen', r.files.fopen)
+    r.files.fail_rename = False
+    assert b'title=Q2 Pod\n' in r.poll()

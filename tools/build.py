@@ -334,6 +334,26 @@ BOOT_PLAY_GIF = (f'/usr/bin/ffmpeg -nostdin -v quiet -threads 1 -probesize 32 -r
 # starts udhcpc later too. A second pass 2 s in, called off if the app has already left and demo is starting Wi-Fi
 # again, catches a shell that took longer. ponytail: 300 ms and 2 s are guesses; a shell slower than 2 s still escapes.
 WIFI_OFF = 'killall -9 wifi_connect.sh udhcpc wpa_supplicant 2>/dev/null; ifconfig wlan0 down 2>/dev/null'
+# Wait for a child, never poll the player. TERM cancels pending retries on takeover.
+MPRIS_RUN = '''        run_mpris() {
+            child= stop=
+            trap 'stop=1; [ -z "$child" ] || kill "$child" 2>/dev/null' TERM
+            for attempt in 1 2 3; do
+                if [ "$attempt" != 1 ]; then
+                    sleep 1
+                    [ -z "$stop" ] || return
+                fi
+                "$1" & child=$!
+                [ -z "$stop" ] || kill "$child" 2>/dev/null
+                wait "$child"
+                if [ -n "$stop" ]; then
+                    wait "$child" 2>/dev/null
+                    return
+                fi
+                child=
+            done
+        }
+'''
 BOOT_HOOK = (b'    /release/bin/demo &\n', f'''    (
         c=/mnt/data/q2-crash.log
         m=/mnt/data/q2-state
@@ -437,9 +457,9 @@ BOOT_HOOK = (b'    /release/bin/demo &\n', f'''    (
         # so they inherit it and their reasons for failing land here, in RAM, instead of on the serial console;
         # emptied once a minute past 512 KB (O_APPEND keeps demo writing at its end), its tail goes in the crash
         # log. stdout stays on the console as stock's; --dev takes both (LOG_HOOK)
-        (while sleep 60; do n=$(wc -c 2>/dev/null </tmp/q2-demo.err); [ "${{n:-0}}" -gt 524288 ] && : >/tmp/q2-demo.err; done) &
+{MPRIS_RUN}        (while sleep 60; do n=$(wc -c 2>/dev/null </tmp/q2-demo.err); [ "${{n:-0}}" -gt 524288 ] && : >/tmp/q2-demo.err; done) &
         while :; do
-            /usr/bin/q2mpris 2>>/tmp/q2-demo.err &
+            run_mpris /usr/bin/q2mpris 2>>/tmp/q2-demo.err &
             /release/bin/demo 2>>/tmp/q2-demo.err
             s=$?
             kill $! 2>/dev/null; wait $! 2>/dev/null
@@ -489,10 +509,10 @@ REMOTE_HOOK = (b'/usr/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf\n',
 # file and its cap. In BOOT_HOOK's start path. The log is a link into an 8 MB tmpfs of its own, twice the trim, so a
 # flood between trims fills that and not /tmp; a failed mkdir, mount or ln leaves no link and the file is /tmp's.
 LOG_HOOK = (b'        (while sleep 60; do n=$(wc -c 2>/dev/null </tmp/q2-demo.err); [ "${n:-0}" -gt 524288 ] && : >/tmp/q2-demo.err; done) &\n'
-            b'        while :; do\n            /usr/bin/q2mpris 2>>/tmp/q2-demo.err &\n            /release/bin/demo 2>>/tmp/q2-demo.err\n',
+            b'        while :; do\n            run_mpris /usr/bin/q2mpris 2>>/tmp/q2-demo.err &\n            /release/bin/demo 2>>/tmp/q2-demo.err\n',
             b'        mkdir /tmp/q2-log && mount -t tmpfs -o size=8m q2-log /tmp/q2-log && ln -s /tmp/q2-log/demo.log /tmp/q2-demo.log\n'
             b'        (while sleep 60; do n=$(wc -c 2>/dev/null </tmp/q2-demo.log); [ "${n:-0}" -gt 4000000 ] && : >/tmp/q2-demo.log; done) &\n'
-            b'        while :; do\n            /usr/bin/q2mpris >>/tmp/q2-demo.log 2>&1 &\n            /release/bin/demo >>/tmp/q2-demo.log 2>&1\n')
+            b'        while :; do\n            run_mpris /usr/bin/q2mpris >>/tmp/q2-demo.log 2>&1 &\n            /release/bin/demo >>/tmp/q2-demo.log 2>&1\n')
 # --dev only: the stale-press notes (input_gates.c stale_note) go to /mnt/data/q2-wheel.log, which the next boot
 # appends to the card's q2-wheel.log, when the card is up, up to 256 KB. In BOOT_HOOK's start path.
 WHEEL_LOG_HOOK = (b'        # card folder .$1\'s binary $2 in demo\'s place, its log $2.log beside it\n',

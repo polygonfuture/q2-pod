@@ -97,6 +97,18 @@ def main():
                 event(fake, 'ready')
                 props = event(fake, 'register')
                 assert props['PlaybackStatus'] == 'Paused' and props['Position'] == 3000000
+                # A saved privacy change can precede a failed masked write.
+                path.unlink()
+                props = event(fake, 'change')
+                assert props['Metadata']['xesam:title'] == 'Q2 Pod'
+                assert not any(props['Metadata']['xesam:artist'])
+                fake.kill(); fake.wait()
+                fake = subprocess.Popen([sys.executable, '-c', FAKE], env=env,
+                                        stdout=subprocess.PIPE, bufsize=0)
+                event(fake, 'ready')
+                assert event(fake, 'register')['Metadata']['xesam:title'] == 'Q2 Pod'
+                record(path, 'Paused', 3000, b'Restored')
+                assert event(fake, 'change')['Metadata']['xesam:title'] == 'Restored'
                 # Switching to a hidden receiver clears the previous player's tags.
                 record(path, 'Paused', 3000, hidden=True)
                 meta = event(fake, 'change')['Metadata']

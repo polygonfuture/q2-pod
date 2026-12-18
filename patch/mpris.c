@@ -120,6 +120,7 @@ void *memchr(const void *, int, unsigned);
 #define POLLNVAL 32
 #define EINTR 4
 #define IN_MOVED_TO 0x80
+#define IN_DELETE 0x200
 #else /* test/mpris.py */
 #include <string.h>
 #include <unistd.h>
@@ -227,7 +228,13 @@ static long long position_now(void) {
 static int bm_read(void) {
     char text[RECORD_MAX];
     int fd = open(RECORD_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return 0;
+    if (fd < 0) {
+        /* A removed record revokes the previous tags, including on re-registration.
+         * Before the first record there is no player to update. */
+        if (!rec.status[0]) return 0;
+        bm_parse("status=Stopped\ntitle=Q2 Pod\n");
+        return 2;
+    }
     int n = read(fd, text, sizeof text - 1);
     close(fd);
     if (n <= 0) return 0;
@@ -408,8 +415,7 @@ static DBusHandlerResult on_signal(DBusConnection *c, DBusMessage *m, void *user
     return DBUS_HANDLER_RESULT_HANDLED;
 }
 
-/* ponytail: a failed bus connection, or the bus going, ends metadata until the next demo run;
- * there is no restart. */
+/* S90play bounds restarts if the bus connection fails or goes away. */
 static void bm_connect(void) {
     DBusError err;
     dbus_error_init(&err);
@@ -437,7 +443,8 @@ int main(void) {
      * authentication can block). */
     signal(SIGTERM, 0);
     int notify_fd = inotify_init1(O_CLOEXEC | O_NONBLOCK), bus_fd;
-    if (notify_fd < 0 || inotify_add_watch(notify_fd, RECORD_DIR, IN_MOVED_TO) < 0) return 1;
+    if (notify_fd < 0 || inotify_add_watch(notify_fd, RECORD_DIR, IN_MOVED_TO | IN_DELETE) < 0)
+        return 1;
     bm_read();
     bm_connect();
     if (!dbus_connection_get_unix_fd(conn, &bus_fd)) return 1;
