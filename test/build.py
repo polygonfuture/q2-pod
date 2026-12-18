@@ -636,6 +636,79 @@ def dac_filter(module):
     assert run(4, 1, clock=0) == 1 and not writes
     assert run(1, 255) == 0 and writes == chips(0x90000, 0x42)
 
+def check_avrcp(daemon):
+    """The packaged handlers, one live player and a long position subscription."""
+    import struct
+    from unicorn import UC_HOOK_CODE
+    from unicorn.mips_const import UC_MIPS_REG_PC, UC_MIPS_REG_RA, UC_MIPS_REG_SP, UC_MIPS_REG_V0
+    from mips import player, helpers
+    u = player(daemon)
+    w, r, arg, _, _, call = helpers(u)
+    session, target, pdu, link, channel = (0x3000000 + i * 1024 for i in range(5))
+    w(session + 4, link, 0, target)
+    w(target, target + 64)
+    w(link + 0x24, channel)
+    w(channel + 16, 672 << 16)
+    w(session + 0x2c, 32)
+    timers, sent = {}, []
+
+    def stub(u, pc, size, _):
+        sp = u.reg_read(UC_MIPS_REG_SP)
+        result = 0
+        if pc == r(0x137570):  # g_list_prepend
+            result = arg(1)
+        elif pc == 0x36f38:  # control formatter
+            assert arg(0) == r(target) and arg(1) in (1, 2)
+            field = bytes.fromhex('00000001006a000158' if arg(1) == 1 else '00000002006a0000')
+            u.mem_write(arg(2), field)
+            u.mem_write(arg(3), struct.pack('<H', len(field)))
+        elif pc == 0x37324:  # GetPlayStatus
+            u.mem_write(arg(1) + 7, struct.pack('>IIB', length, now, 1))
+            result = 12
+        elif pc == r(0x13749c):
+            assert not timers and arg(2) == session
+            timers[arg(0)] = arg(1)
+            result = 9
+        elif pc == r(0x137604):
+            assert arg(0) == 9
+            timers.clear()
+        elif pc == 0x351f0:
+            sent.append((arg(1), bytes(u.mem_read(r(sp + 16), 12))))
+            if failing:
+                result = 0xffffffff
+        else:
+            return
+        u.reg_write(UC_MIPS_REG_V0, result)
+        u.reg_write(UC_MIPS_REG_PC, u.reg_read(UC_MIPS_REG_RA))
+
+    u.hook_add(UC_HOOK_CODE, stub)
+    u.mem_write(pdu, bytes.fromhex('73001003' + '00'*10 + '0100000001'))
+    call(0x3bf74, session, pdu, 1, 19)
+    assert bytes(u.mem_read(pdu, 14)) == bytes.fromhex('73000b040100000001006a000158')
+    u.mem_write(pdu, bytes.fromhex('73001003' + '00'*10 + '0100000002'))
+    call(0x3bf74, session, pdu, 1, 19)
+    assert bytes(u.mem_read(pdu, 13)) == bytes.fromhex('73000a040100000002006a0000')
+    for length in (0xffffffff, 0):  # unknown duration or Hide Track Info
+        sent.clear()
+        now, failing = 4000, False
+        u.mem_write(pdu, bytes.fromhex('001958310000050500418937'))
+        assert call(r(0x12f6dc), session, pdu, 7) == 15 and 60000 in timers
+        now = 84000
+        call(0x14ed20, session, 3)
+        call(0x14ed20, session, 3)
+        assert call(timers.pop(50), session) == 0 and not timers
+        assert sent == [(7, bytes.fromhex('0019583100000505') + struct.pack('>I', now))]
+
+    failing = True
+    u.mem_write(pdu, bytes.fromhex('001958310000050500418937'))
+    assert call(r(0x12f6dc), session, pdu, 7) == 15
+    call(0x14ed20, session, 2)
+    assert call(timers.pop(50), session) == 0
+    assert call(timers.pop(200), session) == 0
+    failing = False
+    assert call(timers.pop(5000), session) == 0 and not timers
+
+
 def validate_assets(directory):
     import functools, json, struct, subprocess
     from build import sha, run, fileoff, symbols, BLUEALSA, GRADIENT_LEAF, WM_PAINT_LEAF, QUEUE_LEAF, HELPER, HELPER_LIKE, BOOT, BOOT_HOOK, REMOTE, REMOTE_HOOK, LOG_HOOK, WHEEL_LOG_HOOK, S90PLAY, S11LOGO, LOGO_HOOK, LOGO_LIGHT, BLUEALSA2, BT_KEEPALIVE, BLUETOOTHD, BT_GRACE, RTC_WRITE, RTC_READ, WIFI_LPS, HOOKS, WATCHDOG, WATCHDOG_SLEEP, DROP_CACHES, STREAM_POLL_CALLS, TIDAL_URL_COPY, DARK_POLLS, WHEEL_TS_READ, PDR
@@ -887,7 +960,16 @@ def validate_assets(directory):
     assert demo[fileoff(demo, CARD_MOUNT_FMT):][:20] == CARD_MOUNT_LINE[1]
     assert read('rootfs.squashfs', BLUEALSA2) == read('stock.squashfs', BLUEALSA2).replace(*BT_KEEPALIVE)  # keep-alive 5 s, Receive Audio
     daemon = read('stock.squashfs', BLUETOOTHD)  # a connection the other side opens: 30 s to 1 s
-    assert read('rootfs.squashfs', BLUETOOTHD) == zero_pdr(daemon.replace(*BT_GRACE), BLUETOOTHD) != zero_pdr(daemon, BLUETOOTHD)
+    from build import btitem
+    from btposition import patch_position
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp)
+        expected = zero_pdr(btitem(out, daemon).replace(*BT_GRACE), BLUETOOTHD)
+        installed = read('rootfs.squashfs', BLUETOOTHD)
+        assert installed == patch_position(out, expected) and BT_GRACE[1] in installed
+    assert struct.unpack_from('<I', demo, fileoff(demo, 0x4feab8))[0] == jal(payload_symbols['btmeta_refresh'])
+    check_avrcp(installed)
     # bluealsa: the A2DP Sink default, the two DROP jumps, the silence sites, and one appended LOAD payload.
     from build import BT_DROP, BT_DROP_HANDLER, BT_DROP_PAYLOAD, BT_SILENCE_SITES, BT_SINK_DEFAULT, patch_bluealsa
     old, new = read('stock.squashfs', BLUEALSA), read('rootfs.squashfs', BLUEALSA)

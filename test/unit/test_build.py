@@ -1700,3 +1700,26 @@ def test_cjk_fonts_full_cuts_nothing_above_u_ffff_either(monkeypatch):
     monkeypatch.setattr(build, 'CJK_KEEP', 'full')
     cut, pack, macro = build.cjk_fonts(cjk_test_font([0x41, 0x4e02, 0x20000]), set())
     assert set(TTFont(io.BytesIO(cut)).getBestCmap()) == {0x41, 0x4e02, 0x20000}
+
+
+@pytest.mark.skipif(not shutil.which('llvm-objcopy'), reason='no LLVM')
+def test_bluetooth_player(tmp_path, monkeypatch):
+    from btposition import patch_position
+    raw = image(0x130000, 0, null=True)
+    for offset, word in [(0x11f6dc, 0x38c14), (0x3d0bc, 0x24040044), (0x3d114, 0x8f998548),
+                         (0x3d118, 0x27399350), (0x3d11c, 0x0411f08c), (0x3e930, 0x8e110000),
+                         (0x3e934, 0x9622002e), (0x3d474, 0x34440106), (0x3d488, 0x34422106)]:
+        struct.pack_into('<I', raw, offset, word)
+    with pytest.raises(ValueError, match='Unexpected bluetoothd'):
+        build.btitem(tmp_path, bytes(raw))
+    monkeypatch.setattr(build, 'sha', lambda _: '75282531b4c8f7ad5bfaa41a50b5ed0ab0b4c0974136df13b456300f2a2da6ee')
+    reader = build.btitem(tmp_path, bytes(raw))
+    patched = patch_position(tmp_path, reader)
+    assert patched[0x3bf74:0x3c260] == reader[0x3bf74:0x3c260] != raw[0x3bf74:0x3c260]
+    assert struct.unpack_from('<I', patched, 0x11f6dc)[0] == 0x14e520
+    assert build.segments(patched)[-1][1][6] == 5
+    for name, addr in [('disconnect', 0x14e420), ('subscribe', 0x14e520), ('tick', 0x14e920), ('change', 0x14ed20)]:
+        code = (tmp_path / (name + '.bin')).read_bytes()
+        assert code and patched[addr:addr + len(code)] == code
+    with pytest.raises(ValueError, match='position hook mismatch'):
+        patch_position(tmp_path, bytes(raw[:0x3d114] + bytes(4) + raw[0x3d118:]))

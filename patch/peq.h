@@ -853,7 +853,9 @@ int volume_value(const char *section, const char *key, int def); /* pending leve
 int output_volume(int way, int def);
 void output_volume_save(void);
 void headset_volume_key(char *key);
-void btmeta_link_changed(void); /* btmeta.c: refresh the receiver's privacy setting on wake */
+int headset_metadata_key(char *key);
+void btmeta_link(int entering);
+void btmeta_refresh(void); /* btmeta.c: publish on the next UI pass after a link or track change */
 void headset_poll(void), headset_eq_poll(void), headset_manual(void);
 int headset_button_test(int code);
 /* headset.c publishes one word to Bluetooth settings. Zero means unreported, including for

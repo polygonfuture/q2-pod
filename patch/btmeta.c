@@ -1,13 +1,13 @@
 /* Bluetooth track information (docs/internals.md#bluetooth-track-information): the record q2mpris
  * (patch/mpris.c) sends to bluetoothd. The UI loop polls at most four times a second with
- * Bluetooth on, plus an immediate poll on link or privacy changes. It reads the same fields
+ * Bluetooth on, plus an immediate poll on track, link or privacy changes. It reads the same fields
  * as stock's send: the play status, g_play_id3_info's tags (the file's name for
  * an empty title), the queue place and the play time. A change, or a position away from the one
  * expected (a seek), writes the record whole. Between records q2mpris runs the clock on from the
  * record's CLOCK_MONOTONIC stamp.
  *
- * Hide Track Info, a row on the Bluetooth page for the device connected, gives it only "Q2 Pod", in
- * the record and in stock's own send. bluetoothd reads a track's text from the second. */
+ * Both AVRCP paths read the same BlueZ player. Apply Hide Track Info to the record before
+ * q2mpris sees it. Only the UI thread reads the player and writes the record. */
 #include "navigation.h"
 
 #define RECORD "/tmp/q2-bt/nowplaying" /* S90play makes the folder (tools/build.py BOOT_HOOK) */
@@ -16,21 +16,17 @@
 #define FIELD 200
 
 static struct {
-    unsigned key, at;    /* fnv of the last record without its position, 0 none; when it went */
-    int sec, playing;    /* the position it gave, and whether it was playing */
-    unsigned seek_track; /* np_track() at a seek, 0 none */
-    int seek_to, seek_pending, seek_paused;
+    unsigned last_track, last_at, last_count, changed_at;
+    int changed, observed, last_total, published_total, previous_total, previous_published,
+        settling;
+    unsigned key, at; /* fnv of the last record without its position, 0 none; when it went */
+    int sec, playing; /* the position it gave, and whether it was playing */
+    unsigned seek_track, seek_at, seek_count; /* track key at a seek, 0 none */
+    int seek_to, seek_pending, seek_paused, seek_from, resuming;
+    unsigned resumed_at;
     char device[16]; /* the last device's hide_key, "" to read its setting again */
     int hide;        /* that device's Hide Track Info for the record */
 } bm;
-
-/* What stock's sendBtHeadsetPlayInfo hands libbtctl, which copies it to bluetoothd. A number under
- * 0 or a null text is left out of the receiver's answer. */
-typedef struct {
-    int track, tracks, length;
-    const char *title, *artist, *album, *genre;
-} bt_track;
-static const bt_track hidden = { -1, -1, -1, "Q2 Pod", 0, 0, 0 };
 
 /* Q2POD BTH and the connected device's address (as its volume's BTV), "" with none. */
 static void hide_key(char *key) {
@@ -39,48 +35,37 @@ static void hide_key(char *key) {
 }
 static int hide_on(const char *key) { return config_value("Q2POD", key, 2, 0); }
 
-/* The link callback can run during a long idle or just after a poll. Refresh on the next UI
- * pass even when the usual 250 ms has not elapsed. */
+/* Both the track-start and link callbacks can run off the UI thread. Coalesce their
+ * requests and let the next UI pass bypass the 250 ms throttle. */
 static int refresh;
-void btmeta_link_changed(void) {
+void btmeta_refresh(void) {
     __atomic_store_n(&refresh, 1, __ATOMIC_RELEASE);
     loop_wake();
 }
 
-/* A track can start on another thread between two clicks, changing bluetoothd's answer
- * even when the UI sees the same setting at both polls. */
-static int sent_hidden;
-static void send_track(const bt_track *track, int hide) {
-    btctl_notify_track_changed(hide ? &hidden : track);
-    __atomic_store_n(&sent_hidden, hide, __ATOMIC_RELAXED);
+/* Serialize the final rename with entry to a link change. Never hold the lock across
+ * a stock callback, a player read, a wake or a flush. Link callbacks can overlap. */
+static int publish_lock[6]; /* zero-initialized MIPS glibc mutex */
+static int changing;
+void btmeta_link(int entering) {
+    pthread_mutex_lock(publish_lock);
+    changing += entering ? 1 : -1;
+    __atomic_store_n(&refresh, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(publish_lock);
+    if (!entering) loop_wake();
 }
 
-/* sendBtHeadsetPlayInfo's one btctl_notify_track_changed, at each track's start, on whichever
- * thread started it. It reads the setting itself, as a track can start before the poll has seen a
- * new device. While a device is still connecting, the last one's answer holds. */
-void ringnav_bt_track(const bt_track *track) {
-    char key[16];
-    hide_key(key);
-    send_track(track, *key ? hide_on(key) : __atomic_load_n(&sent_hidden, __ATOMIC_RELAXED));
-}
-
-/* Another device, or the row's click: bluetoothd keeps the last track it was sent, so a change of
- * answer is sent on this pass. */
+/* Hide until the receiver is unambiguous. */
 static void hide_sync(void) {
     char key[16];
-    hide_key(key);
-    if (!*key) return;
-    int sent = __atomic_load_n(&sent_hidden, __ATOMIC_RELAXED);
-    int hide = !strcmp(key, bm.device) ? bm.hide : hide_on(key);
-    /* stock's send does nothing until the codec is known */
-    if (sent && !hide && *(const volatile int *)bt_showcoding <= 0) return;
+    if (!headset_metadata_key(key)) {
+        bm.hide = 1;
+        *bm.device = 0;
+        return;
+    }
+    if (!strcmp(key, bm.device)) return;
+    bm.hide = hide_on(key);
     memcpy(bm.device, key, sizeof key);
-    bm.hide = hide;
-    if (hide == sent) return;
-    if (hide)
-        send_track(&hidden, 1);
-    else
-        sendBtHeadsetPlayInfo(); /* nothing while stopped, as stock */
 }
 
 static void hide_text(void *label, int on) { list_toggle(label, tr("Hide Track Info"), on); }
@@ -111,11 +96,27 @@ void btmeta_row(widget_t *view) {
     widget_restack(item, 8);
 }
 
+/* Separate CUE ranges can occupy the same queue slot and share a file.
+ * listen_key includes the path and CUE start. Bind a paused seek to the same range. */
+static unsigned bm_track(void *r) {
+    if (!r) return 0;
+    unsigned slot[] = { (unsigned)I(r, REC_CUE_END) };
+    unsigned key = hash_bytes(listen_key(r), (const unsigned char *)slot, sizeof slot);
+    return key | !key;
+}
+
 /* Stock reports the old position until Play: a seek while paused gives its target until then, or
  * until another track. */
 void btmeta_seek(int target) {
-    bm.seek_track = np_track();
+    unsigned at, n;
+    void *r = queue_now(&at, &n);
+    bm.seek_track = bm_track(r);
+    bm.seek_at = at;
+    bm.seek_count = n;
     bm.seek_paused = mclGetPlayStatus() == 3;
+    bm.resuming = 0;
+    int total;
+    if (bm.seek_paused && player_playtime_and_length(&bm.seek_from, &total) < 0) bm.seek_from = -1;
     bm.seek_to = target;
     bm.seek_pending = 1;
 }
@@ -135,13 +136,15 @@ void btmeta_poll(void) {
     static unsigned next;
     if (!(g_bluetoothflag || bt_linkstatus)) {
         bm.key = 0;
+        bm.observed = bm.settling = bm.last_total = bm.published_total = 0;
         bm.seek_pending = 0;
+        /* Keep a paused seek across reconnect only while playback stays paused. */
+        if (bm.seek_paused && mclGetPlayStatus() != 3) bm.seek_paused = 0;
         return;
     }
     unsigned t = time_now_ms(), at, n;
     if (!__atomic_exchange_n(&refresh, 0, __ATOMIC_ACQUIRE) && (int)(t - next) < 0) return;
     next = t + 250;
-    hide_sync();
     int status = mclGetPlayStatus(); /* 1 stopped, 2 playing, 3 paused */
     const char *id3 = (const char *)g_play_id3_info, *name = 0;
     void *r = queue_now(&at, &n);
@@ -152,16 +155,63 @@ void btmeta_poll(void) {
     bm_field(album, id3 + ID3_ALBUM);
     bm_field(genre, id3 + ID3_GENRE);
     int sec = 0, total = 0;
-    if (player_playtime_and_length(&sec, &total) < 0 || status == 1) sec = total = 0;
-    if (bm.seek_track && (status == 1 || np_track() != bm.seek_track)) {
+    int valid = player_playtime_and_length(&sec, &total) >= 0;
+    if (!valid || status == 1) sec = total = 0;
+    hide_sync();
+    if (__atomic_load_n(&refresh, __ATOMIC_ACQUIRE)) return;
+    unsigned track = bm_track(r);
+    /* A different slot in the same queue can hold a second copy of the song.
+     * Removing preceding entries can move the same paused song to a new slot. */
+    if (bm.seek_track &&
+        (status == 1 || track != bm.seek_track || (bm.seek_count == n && bm.seek_at != at))) {
         bm.seek_track = 0;
         bm.seek_pending = bm.seek_paused = 0;
     }
-    if (status != 3) bm.seek_paused = 0;
+    bm.seek_at = at;
+    bm.seek_count = n;
+    int skipped =
+        bm.observed && (bm.last_track != track || (bm.last_count == n && bm.last_at != at));
+    if (skipped) {
+        bm.previous_total = bm.last_total;
+        bm.previous_published = bm.published_total;
+        bm.changed_at = t;
+        bm.changed = bm.settling = 1;
+    }
+    int stale =
+        bm.settling && (!total || total == bm.previous_total || total == bm.previous_published);
+    /* Play can precede the clock update. Wait at most two seconds for it.
+     * A changed clock also catches a Play/Pause between two samples. */
+    if (bm.seek_paused) {
+        if (status == 2 && !bm.resuming) {
+            bm.resuming = 1;
+            bm.resumed_at = t;
+        }
+        /* A paused seek can precede the new song's first clock. Its arrival is not Play. */
+        if (valid && (bm.seek_from < 0 || (bm.settling && status == 3))) bm.seek_from = sec;
+        if ((valid && sec != bm.seek_from) || status == 1 ||
+            (bm.resuming && t - bm.resumed_at >= 2000))
+            bm.seek_paused = 0;
+    }
     if (bm.seek_pending || bm.seek_paused) sec = bm.seek_to;
+    /* On a skip the queue and tags can move before the player clock. Never pair a new
+     * title with the preceding track's running clock while the two are settling. A
+     * seek or a fresh duration wins immediately. Equal-length songs time out. */
+    /* Observe each song even when a record is unchanged or its rename fails.
+     * Keep the preceding duration fixed while retrying this song. */
+    bm.observed = 1;
+    bm.last_track = track;
+    bm.last_count = n;
+    bm.last_at = at;
+    int hold = stale && (!bm.seek_pending || bm.seek_paused) && t - bm.changed_at < 1500;
+    if (hold) {
+        total = 0;
+        if (!bm.seek_paused) sec = 0;
+    } else if (total > 0)
+        bm.last_total = total;
+    int duration = total;
     unsigned place = playback_place(at) + 1;
     if (bm.hide) {
-        memcpy(title, hidden.title, strlen(hidden.title) + 1);
+        memcpy(title, "Q2 Pod", sizeof "Q2 Pod");
         *artist = *album = *genre = 0;
         total = 0;
         place = 0;
@@ -176,12 +226,26 @@ void btmeta_poll(void) {
                     title, artist, album, genre, total * 1000, place);
     unsigned key = fnv(FNV_SEED, (const unsigned char *)text);
     int expected = bm.sec + (bm.playing ? (int)((t - bm.at) / 1000) : 0);
-    if (key == bm.key && sec <= expected + SEEK_S && sec + SEEK_S >= expected && !bm.seek_pending)
+    /* Publish the first unmasked time even within the usual seek tolerance. */
+    if (!(bm.hide && bm.changed) && hold == bm.settling && key == bm.key &&
+        sec <= expected + SEEK_S && sec + SEEK_S >= expected && !bm.seek_pending)
         return;
     tk_snprintf(text + k, sizeof text - (unsigned)k, "position=%d\nnow=%u\n", sec * 1000,
                 (unsigned)now_ms());
-    if (!blob_io(RECORD, RECORD ".tmp", text, strlen(text), 1)) return; /* again next pass */
+    /* A receiver can change during flush or close. Only rename a current snapshot. */
+    if (!blob_io(0, RECORD ".tmp", text, strlen(text), 1)) return;
+    pthread_mutex_lock(publish_lock);
+    int saved =
+        !changing && !__atomic_load_n(&refresh, __ATOMIC_ACQUIRE) && !rename(RECORD ".tmp", RECORD);
+    pthread_mutex_unlock(publish_lock);
+    if (!saved) {
+        unlink(RECORD ".tmp");
+        return;
+    }
+    bm.changed = 0;
+    if (duration) bm.published_total = duration;
     bm.key = key;
+    bm.settling = hold;
     bm.seek_pending = 0;
     bm.sec = sec;
     bm.at = t;

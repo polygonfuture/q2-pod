@@ -44,10 +44,13 @@ def event(proc, kind, timeout=3):
     return props
 
 
-def record(path, status='Playing', position=1000, title='日本語'.encode()):
+def record(path, status='Playing', position=1000, title='日本語'.encode(), hidden=False):
     """A record as patch/btmeta.c writes it (test/fw/test_btmeta.py), renamed into place."""
     text = (b'status=%s\ntitle=%s\nartist=Someone\nalbum=Album\ngenre=Pop\nduration=200000\ntrack=3\n'
             b'position=%d\nnow=%d\n' % (status.encode(), title, position, int(time.monotonic()*1000) & 0xffffffff))
+    if hidden:
+        text = (b'status=%s\ntitle=Q2 Pod\nartist=\nalbum=\ngenre=\nduration=0\ntrack=0\n'
+                b'position=%d\nnow=%d\n' % (status.encode(), position, int(time.monotonic()*1000) & 0xffffffff))
     tmp = path.with_suffix('.tmp')
     tmp.write_bytes(text)
     tmp.replace(path)
@@ -94,6 +97,16 @@ def main():
                 event(fake, 'ready')
                 props = event(fake, 'register')
                 assert props['PlaybackStatus'] == 'Paused' and props['Position'] == 3000000
+                # Switching to a hidden receiver clears the previous player's tags.
+                record(path, 'Paused', 3000, hidden=True)
+                meta = event(fake, 'change')['Metadata']
+                assert meta['xesam:title'] == 'Q2 Pod' and not meta['xesam:album']
+                assert not any(meta['xesam:artist']) and not any(meta['xesam:genre'])
+                assert not meta['mpris:length'] and not meta['xesam:trackNumber']
+                for position in (42000, 0):  # seek and skip
+                    record(path, 'Paused', position, hidden=True)
+                    props = event(fake, 'change')
+                    assert props['Position'] == position * 1000 and 'Metadata' not in props
                 helper.terminate()
                 event(fake, 'unregister')
                 assert helper.wait(timeout=3) == 0

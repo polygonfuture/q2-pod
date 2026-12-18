@@ -768,8 +768,7 @@ BT_PARAMS = (0x501be4, 0x0411f5ef)  # config_bt_init's reset moves before the co
 # autoLinkBluetooth's bal checkPairDev also skips while the link list holds a connected link.
 BT_STATUS = (0x4fe100, 0x0320f809)
 BT_AUTOLINK = (0x4ff92c, 0x0411fd04)
-# sendBtHeadsetPlayInfo's jalr btctl_notify_track_changed, the only one: jal ringnav_bt_track, which gives a
-# device with Hide Track Info on no track (btmeta.c).
+# Wake the UI instead of calling btctl_notify_track_changed on the playback thread.
 BT_TRACK = (0x4feab8, 0x0320f809)
 # checkBluetoothStatus' two bal getBtService, after the Q2's link and after the other side's: jal headset_bt_service,
 # which with Receive Audio off makes a device that plays and sends one the Q2 sends to (docs/internals.md).
@@ -2595,7 +2594,7 @@ def compile_payload(out):  # pragma: no mutate block
         f'--undefined={WM_PAINT_LEAF[2]}', f'--undefined={QUEUE_LEAF[2]}', f'--undefined={FONT_GLYPH_LEAF[2]}', '--undefined=ringnav_audio_extension', '--undefined=ringnav_record_sort', '--undefined=start_mute', '--undefined=start_sleep', '--undefined=lock_clock_format', '--undefined=ringnav_genre_copy', '--undefined=ringnav_lyric_save', '--undefined=ringnav_lyric_drop', '--undefined=ringnav_cover_copy','--undefined=ringnav_folder_rm','--undefined=ringnav_bootmode', '--undefined=lockscreen_access','--undefined=lockscreen_dark','--undefined=ringnav_ts_read',
         '--undefined=ringnav_baidu_poll', '--undefined=ringnav_tidal_poll', '--undefined=ringnav_tidal_url', '--undefined=addon_m3u_dir', *[f'--undefined={e}' for e in sorted({e for e, *_ in ICONV_CMD_CALLS})], '--undefined=ringnav_playlist_add', f'--undefined={COVERINFO_CALL[2]}',
         '--undefined=coverflow_player_cover', '--undefined=coverflow_grid_cover', '--undefined=coverflow_album_cover', '--undefined=coverflow_folder_cover', '--undefined=headset_bt_init',
-        '--undefined=headset_status_register', '--undefined=headset_bt_autolink', '--undefined=headset_bt_service', '--undefined=ringnav_bt_track', '--undefined=ringnav_scan_subfolder', *[f'--undefined={guard[2]}' for guard in PNG_GUARDS],
+        '--undefined=headset_status_register', '--undefined=headset_bt_autolink', '--undefined=headset_bt_service', '--undefined=btmeta_refresh', '--undefined=ringnav_scan_subfolder', *[f'--undefined={guard[2]}' for guard in PNG_GUARDS],
         *[f'--undefined={name}' for *_, name in WIFI_NAME_CALLS],
         *nav,out/'trampoline.o',*extra,'-o',out/'patch.elf')
     run('llvm-objcopy','-O','binary',out/'patch.elf',out/'patch.bin')
@@ -2613,6 +2612,30 @@ def check_rootfs_size(size, stock_size):
     free = stock_size - size
     check(free >= ROOTFS_FREE_MIN, f'Repacked rootfs leaves {free:,} bytes of stock size free, '
                                    f'{ROOTFS_FREE_MIN - free:,} short of ROOTFS_FREE_MIN ({ROOTFS_FREE_MIN:,})')
+
+def btitem(out, daemon):
+    """Replace just the V1.39 Now Playing handler, called with t9 set by the browsing dispatcher."""
+    start, end = 0x3bf74, 0x3c260
+    check(sha(daemon) == '75282531b4c8f7ad5bfaa41a50b5ed0ab0b4c0974136df13b456300f2a2da6ee',
+          'Unexpected bluetoothd for GetItemAttributes')
+    obj = out/'btitem.o'
+    run('clang', *[f for f in FLAGS if f not in ('-mno-abicalls', '-G0', '-fno-pic')],
+        '-fPIC', '-mabicalls', '-mnan=2008', '-mabs=2008', '-c', ROOT/'patch/btitem.c', '-o', obj)
+    check('.rel.text' not in run('readelf', '-rW', obj), 'btitem needs relocation')
+    run('llvm-objcopy', '-O', 'binary', '--only-section=.text', obj, out/'btitem.bin')
+    code = (out/'btitem.bin').read_bytes()
+    check(0 < len(code) <= end - start, 'GetItemAttributes outgrew its handler')
+    # Debug logging uses a3, the incoming length. Save it in the free word
+    # above the dispatcher's gp spill and restore it after the log call.
+    data = bytearray(daemon)
+    data[start:start + len(code)] = code
+    def jump(pc, dest, op=0x10000000):
+        return op | (((dest - pc - 4) // 4) & 0xffff)
+    struct.pack_into('<I', data, 0x3ec44, jump(0x3ec44, 0x3c298, 0x14400000))
+    struct.pack_into('<I', data, 0x3ed30, jump(0x3ed30, 0x3c2a0))
+    struct.pack_into('<4I', data, 0x3c298, jump(0x3c298, 0x3ece8), 0xafa7001c,
+                     jump(0x3c2a0, 0x3ec4c), 0x8fa7001c)
+    return bytes(data)
 
 def compile_helper(out, cat, src, name, rels):
     """Link patch/{src}.c and start.c as name against the stock rootfs's libraries rels."""
@@ -3192,7 +3215,7 @@ def build(zip_path, out, logo, dev=False, repo=REPO, stock_flac=False):  # pragm
     patch_word(patched, *BT_AUTOLINK, jal(ps['headset_bt_autolink']), 'Bluetooth: auto-link keeps an incoming link')
     check(word(raw_demo, BT_TRACK[0] - 4) == lw['btctl_notify_track_changed'],
           'Bluetooth track: expected btctl_notify_track_changed')
-    patch_word(patched, *BT_TRACK, jal(ps['ringnav_bt_track']), 'Bluetooth: Hide Track Info')
+    patch_word(patched, *BT_TRACK, jal(ps['btmeta_refresh']), 'Bluetooth: publish on the next UI pass')
     for site in BT_SERVICE:
         patch_word(patched, *site, jal(ps['headset_bt_service']), 'Bluetooth: Receive Audio off sends')
     patch_word(patched, *SCAN_REFRESH, jal(ps['ringnav_scan_refresh']), 'folder scan refreshes existing tags')
@@ -3423,7 +3446,9 @@ def build(zip_path, out, logo, dev=False, repo=REPO, stock_flac=False):  # pragm
     (out/'config.ini').write_bytes(default_config(cat(DEFAULT_CONFIG)))
     (out/'S11logo').write_bytes(once(cat(S11LOGO), *LOGO_HOOK, 'Unexpected S11logo_display_shell'))
     (out/'bluealsa2').write_bytes(once(cat(BLUEALSA2), *BT_KEEPALIVE, 'Unexpected bluealsa2'))
-    (out/'bluetoothd').write_bytes(zero_pdr(once(cat(BLUETOOTHD), BT_GRACE[0], BT_GRACE[1], 'Unexpected bluetoothd'), BLUETOOTHD))
+    from btposition import patch_position
+    daemon = once(btitem(out, cat(BLUETOOTHD)), BT_GRACE[0], BT_GRACE[1], 'Unexpected bluetoothd')
+    (out/'bluetoothd').write_bytes(patch_position(out, zero_pdr(daemon, BLUETOOTHD)))
     for path, hook in ((SD_MOUNT, SD_MOUNT_HOOK), (WIFI_CONNECT, WPA_HOOK), (PASSWD, PASSWD_HOOK), (GROUP, GROUP_HOOK)):
         (out/path.rsplit('/', 1)[-1]).write_bytes(once(cat(path), *hook, f'Unexpected {path}'))
     logo_data = logo.read_bytes()

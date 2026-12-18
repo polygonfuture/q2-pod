@@ -47,7 +47,10 @@ for event,links,paired,connecting,saved in ((3,[(a_mac,5)],True,0,a_mac),(3,[(a_
         (4,[(a_mac,5)],True,1,a_mac)):
     link=BtLinkMachine(links,paired,connecting,saved); addr=link.string(b_mac)
     link.call(address=payload_syms['headset_bt_status'],args=(event,addr,0x1234,0x5678),gap=0)
-    assert link.links==[list(x) for x in links] and link.calls[-2]==('device_status',event,addr,0x1234,0x5678)
+    assert link.links==[list(x) for x in links] and link.calls[-4]==('device_status',event,addr,0x1234,0x5678)
+    locks=[c[:2] for c in link.calls if c[0].startswith('pthread_mutex_')]
+    assert locks==[('pthread_mutex_lock@GLIBC_2.0',locks[0][1]),('pthread_mutex_unlock@GLIBC_2.0',locks[0][1])]*2
+    assert link.calls[-3][:2]==locks[2] and link.calls[-2][:2]==locks[3]
     assert link.calls[-1][0]=='stock_loop_futex' and link.calls[-1][2:]==(129,1)
     passed()
 for links,paired,want in (([],True,1),([],False,0),([(b_mac,3)],True,0),([(b_mac,4)],True,1),
@@ -59,14 +62,13 @@ link=BtLinkMachine([]); link.config['BTAUTO']='0'; link.present.add('/mnt/data/c
 assert link.call(address=payload_syms['headset_bt_autolink'],args=(link.string(a_mac),0,0,0),gap=0)==0
 assert 'checkPairDev' not in [c[0] for c in link.calls]; passed()
 
-# Hide Track Info: stock's send at a track's start reaches libbtctl through ringnav_bt_track (BT_TRACK).
+# The stock track-start call only signals the UI. No libbtctl send can bypass privacy.
 from build import BT_TRACK
-assert struct.unpack_from('<I',demo,fileoff(demo,BT_TRACK[0]))[0]==jal(payload_syms['ringnav_bt_track'])
-song,nobody=(3,12,200,'Song','Artist','Album','Genre'),(-1,-1,-1,'Q2 Pod',None,None,None)
+assert struct.unpack_from('<I',demo,fileoff(demo,BT_TRACK[0]))[0]==jal(payload_syms['btmeta_refresh'])
 track=BtTrackMachine([(a_mac,3)]); track.present.add('/mnt/data/config.ini')
-assert track.send()==[song]
-track.config['BTHAAAAAAAAAAAA']='1'; assert track.send()==[nobody]
-track.links=[[b_mac,3]]; assert track.send()==[song]; passed()
+assert track.send()==[]
+track.config['BTHAAAAAAAAAAAA']='1'; assert track.send()==[]
+track.links=[[b_mac,3]]; assert track.send()==[]; passed()
 
 ov=OutputVolumeMachine(); assert ov.output(1)==20  # first connection inherits the current level
 ov.save(65)

@@ -19,14 +19,15 @@ def record(status, position, now, title='Moment s Notice', track=1):
             f'duration=200000\ntrack={track}\nposition={position}\nnow={now}\n').encode()
 
 
-def test_the_record_is_written_whole_on_a_change(fw, mcl, records):
+@pytest.mark.parametrize('stale', [200, 293])
+def test_the_record_is_written_whole_on_a_change(fw, mcl, records, stale):
     files, now = Files(fw), {'ms': 10000, 'status': PLAYING, 'sec': 5}
     fw.mock('time_now_ms', lambda *_: now['ms'])
     fw.mock('fw_clock_gettime', lambda which, t, *_: struct.pack_into('<qq', (C.c_char * 16).from_address(t), 0,
                                                                         now['ms'] // 1000, now['ms'] % 1000 * 1000000))
     fw.mock('mclGetPlayStatus', lambda *_: now['status'])
     fw.mock('player_playtime_and_length', lambda s, t, *_: C.memmove(s, struct.pack('<i', now['sec']), 4)
-            and C.memmove(t, struct.pack('<i', 200), 4) and 0)
+            and C.memmove(t, struct.pack('<i', now.get('total', 200)), 4) and 0)
     info = fw.var('fw_ctx_g_play_id3_info', C.c_char * 2716)
     for field, text in ((O['ID3_TITLE'], 'Moment\x02s Notice'), (O['ID3_ARTIST'], 'Tran' + 'é' * 100),
                         (O['ID3_ALBUM'], 'Blue Train'), (0x604, 'Jazz')):
@@ -42,8 +43,23 @@ def test_the_record_is_written_whole_on_a_change(fw, mcl, records):
         return files.files.pop(FILE, None)
 
     assert look() is None  # Bluetooth off
+    links(fw, (3, HOME))
     bt.value = 1
-    assert look() == record('Playing', 5000, 10500)
+    files.fail_rename = True
+    assert look(ms=0) is None
+    files.fail_rename = False
+    fw.fn('btmeta_refresh', None)()
+    assert FILE not in files.files
+    poll()
+    assert files.files.pop(FILE) == record('Playing', 5000, 10250)  # retry the same slot
+    mcl.pos = 1
+    assert b'position=0\n' in (look(ms=250) or b'')
+    mcl.pos = 0
+    seek(5)
+    fw.fn('btmeta_refresh', None)()
+    assert FILE not in files.files
+    poll()
+    assert files.files.pop(FILE) == record('Playing', 5000, 10500)
     assert look(ms=100) is None  # four a second at most
     assert look(ms=1900, sec=7) is None  # playing on as expected
     assert look(sec=12) == record('Playing', 12000, 12750)  # a seek
@@ -55,116 +71,327 @@ def test_the_record_is_written_whole_on_a_change(fw, mcl, records):
     assert look(status=PLAYING, sec=60) == record('Playing', 60000, 18750)
     info[O['ID3_TITLE']] = b'\0'
     mcl.pos = 1
-    assert look(sec=0) == record('Playing', 0, 19000, title='02 Moment.flac', track=2)  # no title: the file's name
+    assert look(sec=60, total=0) == record('Playing', 0, 19000, title='02 Moment.flac', track=2).replace(b'200000', b'0')  # no title: the file's name
     bt.value = 0
     assert look() is None
     bt.value = 1
-    assert look() == record('Playing', 0, 19500, title='02 Moment.flac', track=2)  # written again on Bluetooth's return
+    assert look(sec=0, total=200) == record('Playing', 0, 19500, title='02 Moment.flac', track=2)  # written again on Bluetooth's return
+
+    # At track start the new title may still have the old running clock.
+    changed = fw.fn('btmeta_refresh', None)
+    mcl.pos = 0
+    now.update(sec=4)
+    changed()
+    assert FILE not in files.files
+    poll()
+    first = record('Playing', 0, 19500, title='01 Blue Train.flac')
+    assert files.files.pop(FILE) == first.replace(b'duration=200000', b'duration=0')
+    assert look() is None
+    assert look(sec=0) is None  # elapsed can reset before duration
+    paused = look(status=PAUSED, sec=4)
+    assert paused and b'duration=0\n' in paused and b'position=0\n' in paused
+    new = look(status=PLAYING, sec=0, total=293)
+    assert new and b'duration=293000\n' in new
+    # A replacement queue can start at the same index.
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/B/Fresh.flac')])
+    mixed = look(sec=4)
+    assert mixed and b'title=Fresh.flac' in mixed and b'duration=0\n' in mixed and b'position=0\n' in mixed
+    assert look(ms=1500, sec=5) == record('Playing', 5000, 22250, title='Fresh.flac').replace(b'200000', b'293000')
+    # A transient unavailable clock followed by the previous duration.
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/C/Next.flac')])
+    unknown = look(sec=60, total=0)
+    assert unknown and b'duration=0\n' in unknown
+    assert look(sec=5, total=293) is None
+    assert look(sec=0, total=210) is not None
+    # Two replacements with identical displayed fields must still settle on time.
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/D/Same.flac')])
+    assert look(sec=2, status=PAUSED) is not None
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/E/Same.flac')])
+    assert look() is None
+    assert look(ms=1250) is None
+    resolved = look()
+    assert resolved and b'duration=210000\n' in resolved
+
+    # The previous song's duration can change while an atomic write fails.
+    files.fail_rename = True
+    assert look(sec=60, total=293, status=PLAYING) is None
+    files.fail_rename = False
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/F/New.flac')])
+    assert b'position=0\n' in (look() or b'')
+    # A failed first fresh record must leave the guard active for a retry.
+    files.fail_rename = True
+    assert look(sec=0, total=300) is None
+    files.fail_rename = False
+    assert look(sec=60, total=293) is None
+    assert look(sec=2, total=0, status=PAUSED) is not None
+    assert b'position=2000\n' in (look(ms=1500) or b'')
+
+    # Skip again before a failed fresh clock can be published.
+    assert look(sec=1, total=200, status=PLAYING)
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/G/B.flac')])
+    assert b'position=0\n' in (look() or b'')
+    files.fail_rename = True
+    assert look(total=293) is None
+    files.fail_rename = False
+    assert look(total=200) is None  # stale again before the second skip
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/H/C.flac')])
+    assert b'duration=0\n' in (look(total=stale) or b'')
+    # A new segment can share both the file and the queue slot.
+    path = b'/mnt/mmc/Full.flac'
+    Queue(fw, mcl, [records.song(path, cue=(0, 200))])
+    assert look(sec=60, total=200, status=PAUSED)
+    seek(42)
+    assert b'position=42000\n' in (look() or b'')
+    Queue(fw, mcl, [records.song(path, cue=(0, 300))])
+    assert b'position=0\n' in (look() or b'')
+    assert b'position=1000\n' in (look(sec=1, total=300) or b'')
+
+    # Reconnect while still paused. A subsequent Play and Pause with Bluetooth off
+    # must retire the old seek even if the same song is selected on reconnect.
+    seek(42)
+    assert b'position=42000\n' in look()
+    bt.value = 0
+    assert look() is None
+    bt.value = 1
+    changed()
+    assert b'position=42000\n' in look(ms=0)
+    bt.value = 0
+    assert look(status=PLAYING, sec=51) is None
+    assert look(status=PAUSED, sec=52) is None
+    bt.value = 1
+    changed()
+    assert b'position=52000\n' in look(ms=0)
 
 
-TRACK_FIELDS = ('track', 'tracks', 'length', 'title', 'artist', 'album', 'genre')
-
-
-class Track(C.Structure):  # btctl_notify_track_changed's
-    _fields_ = [(n, C.c_int if i < 3 else C.c_char_p) for i, n in enumerate(TRACK_FIELDS)]
-
-
-NOBODY = (-1, -1, -1, b'Q2 Pod', None, None, None)
-SONG = (3, 12, 200, b'Moment s Notice', b'John Coltrane', b'Blue Train', b'Jazz')
 CAR, HOME = '1A:2B:3C:4D:5E:6F', 'AA:BB:CC:DD:EE:FF'
 
 
 class Receiver:
-    """What bluetoothd was last sent, through stock's sendBtHeadsetPlayInfo (its call hooked) or the payload's own."""
+    """Read the shared record published by the UI for both AVRCP paths."""
     def __init__(self, fw, **config):
-        self.fw, self.sent, self.now = fw, [], 10000
+        self.fw, self.now = fw, 10000
         self.config, self.files = Config(fw, **config), Files(fw)
         fw.mock('time_now_ms', lambda *_: self.now)
         fw.mock('mclGetPlayStatus', lambda *_: PLAYING)
         fw.mock('player_playtime_and_length', lambda s, t, *_: C.memmove(t, struct.pack('<i', 200), 4) and 0)
-        fw.mock('btctl_notify_track_changed', lambda t, *_: self.sent.append(
-            tuple(getattr(Track.from_address(t), n) for n in TRACK_FIELDS)))
-        fw.mock('sendBtHeadsetPlayInfo', lambda *_: self.track_starts() or 1)
         info = fw.var('fw_ctx_g_play_id3_info', C.c_char * 2716)
         for field, text in ((O['ID3_TITLE'], b'Moment s Notice'), (O['ID3_ARTIST'], b'John Coltrane'),
                             (O['ID3_ALBUM'], b'Blue Train'), (0x604, b'Jazz')):
             C.memmove(C.addressof(info) + field, text + b'\0', len(text) + 1)
         fw.var('g_bluetoothflag', C.c_ubyte).value = 1
-        self.codec = fw.var('fw_ctx_bt_showcoding', C.c_int)
-        self.codec.value = 1
 
     def track_starts(self):
-        song = Track(*SONG)
-        self.fw.fn('ringnav_bt_track', None, C.c_void_p)(C.addressof(song))
+        self.fw.fn('btmeta_refresh', None)()
+        assert FILE not in self.files.files
 
     def poll(self, ms=250):
-        """One pass: what was sent to bluetoothd in it, and q2mpris's record if it was written."""
-        self.sent.clear()
         self.now += ms
         self.fw.fn('btmeta_poll', None)()
-        return self.sent[:], self.files.files.pop(FILE, None)
+        return self.files.files.pop(FILE, None)
 
 
 def named(record):
     return any(word in record for word in (b'Moment', b'Coltrane', b'Blue Train', b'Jazz', b'200000'))
 
 
-def test_a_device_with_hide_track_info_on_gets_q2_pod_alone_from_both_senders(fw):
+def test_hide_track_info_on_switch_seek_and_skip(fw, mcl, records, stock_status):
     r = Receiver(fw, BTH1A2B3C4D5E6F=1)
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/First.flac'), records.song(b'/mnt/mmc/Private.flac')])
+    links(fw, (3, HOME))
+    assert named(r.poll())
     links(fw, (3, CAR))
-    sent, record = r.poll()  # bluetoothd may hold a track from before the link
-    assert sent == [NOBODY]
-    assert record.startswith(b'status=Playing\ntitle=Q2 Pod\nartist=\nalbum=\ngenre=\nduration=0\ntrack=0\n')
-    assert r.poll() == ([], None)  # sent once
+    notify = status_callback(fw)
+    notify(3, CAR.encode(), None, None)
+    hidden = b'status=Playing\ntitle=Q2 Pod\nartist=\nalbum=\ngenre=\nduration=0\ntrack=0\n'
+    assert r.poll(ms=1).startswith(hidden)
+    fw.fn('btmeta_seek', None, C.c_int)(42)
+    assert r.poll().startswith(hidden + b'position=42000\n')
+    mcl.pos = 1
+    info = fw.var('fw_ctx_g_play_id3_info', C.c_char * 2716)
+    C.memmove(C.addressof(info) + O['ID3_TITLE'], b'Private\0', 8)
     r.track_starts()
-    assert r.sent == [NOBODY]
+    r.track_starts()  # coalesced, no write until the next UI pass
+    assert r.poll(ms=1).startswith(hidden + b'position=0\n')
+    assert r.poll(ms=1500).startswith(hidden)  # the settled clock must still hide the tags
+    links(fw, (5, CAR))  # no address while connecting
+    r.track_starts()
+    assert r.poll(ms=1) is None
+    links(fw, (3, HOME))
+    notify(3, HOME.encode(), None, None)
+    assert b'title=Private\n' in r.poll(ms=1)
 
 
-def test_any_other_device_gets_the_track_as_stock_sent_it_and_nothing_more(fw):
+def test_a_track_start_before_the_link_poll_uses_the_new_receivers_setting(fw):
     r = Receiver(fw, BTH1A2B3C4D5E6F=1)
     links(fw, (3, HOME))
-    sent, record = r.poll()
-    assert sent == [] and named(record)
+    assert named(r.poll())
+    links(fw, (3, CAR))
     r.track_starts()
-    assert r.sent == [SONG]
+    assert not named(r.poll(ms=1))
+    assert r.poll() is None
 
 
-def test_another_device_is_sent_its_own_answer_without_waiting_for_a_track(fw):
+@pytest.mark.parametrize('devices', [(), ((5, CAR),), ((3, CAR), (3, HOME)), ((3, HOME), (5, CAR))])
+def test_only_one_known_receiver_may_see_tags(fw, devices):
     r = Receiver(fw, BTH1A2B3C4D5E6F=1)
     links(fw, (3, HOME))
+    assert named(r.poll())
+    links(fw, *devices)
+    assert not named(r.poll())
+    links(fw, (3, HOME))
+    assert named(r.poll())
+
+
+def test_link_change_during_read_retries_on_the_next_pass(fw):
+    r = Receiver(fw, BTH1A2B3C4D5E6F=1)
+    links(fw, (3, HOME))
+    assert named(r.poll())
+
+    def switch(*_):
+        links(fw, (3, CAR))
+        r.track_starts()
+        return PLAYING
+
+    fw.mock('mclGetPlayStatus', switch)
+    assert r.poll() is None
+    fw.mock('mclGetPlayStatus', lambda *_: PLAYING)
+    assert not named(r.poll(ms=1))
+
+
+def test_paused_seek_survives_reindex_and_delayed_clock(fw, mcl, records):
+    r = Receiver(fw)
+    links(fw, (3, HOME))
+    song = b'/mnt/mmc/B.flac'
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/A.flac'), records.song(song)])
+    mcl.pos = 1
+    status, sec = PAUSED, 12
+    fw.mock('mclGetPlayStatus', lambda *_: status)
+    fw.mock('player_playtime_and_length', lambda s, t, *_: C.memmove(s, struct.pack('<i', sec), 4) and
+            C.memmove(t, struct.pack('<i', 200), 4) and 0)
     r.poll()
-    links(fw, (3, CAR))
-    r.track_starts()  # before the poll has seen the car
-    assert r.sent == [NOBODY]
-    sent, record = r.poll()
-    assert sent == [] and not named(record)  # the track hook already hid the title
+    seek = fw.fn('btmeta_seek', None, C.c_int)
+    seek(42)
+    assert b'position=42000\n' in r.poll()
+    Queue(fw, mcl, [records.song(song)])
+    mcl.pos = 0
+    assert b'position=42000\n' in r.poll()
+    status = PLAYING
+    assert b'position=42000\n' in r.poll()
+    assert b'position=12000\n' in r.poll(ms=2000)
+    status = PAUSED
+    seek(42)
+    assert b'position=42000\n' in r.poll()
+    sec = 53  # a quick Play and Pause between polls
+    assert b'position=53000\n' in r.poll()
+
+
+@pytest.mark.parametrize('capture', [True, False])
+def test_failed_clock_read_does_not_erase_paused_seek(fw, mcl, records, capture):
+    r = Receiver(fw)
     links(fw, (3, HOME))
-    r.codec.value = 0  # stock's send does nothing yet
-    assert r.poll() == ([], None)
-    r.codec.value = 1
-    sent, record = r.poll()
-    assert sent == [SONG] and named(record)
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/A.flac')])
+    fw.mock('mclGetPlayStatus', lambda *_: PAUSED)
+    valid = True
 
+    def clock(s, t, *_):
+        if not valid:
+            return -1
+        C.memmove(s, struct.pack('<i', 12), 4)
+        C.memmove(t, struct.pack('<i', 200), 4)
+        return 0
 
-def test_the_last_device_s_answer_holds_while_none_is_connected(fw):
-    r = Receiver(fw, BTH1A2B3C4D5E6F=1)
-    links(fw, (3, CAR))
+    fw.mock('player_playtime_and_length', clock)
     r.poll()
-    links(fw, (5, CAR))  # connecting again
-    assert r.poll() == ([], None)
-    r.track_starts()
-    assert r.sent == [NOBODY]
+    valid = not capture
+    fw.fn('btmeta_seek', None, C.c_int)(42)
+    valid = True
+    assert b'position=42000\n' in r.poll()
+    for valid in (capture, True):
+        rec = r.poll()
+        assert not rec or b'position=42000\n' in rec
 
 
-def test_a_link_change_refreshes_both_senders_even_during_the_poll_delay(fw, stock_status):
+def test_receiver_change_during_close_cancels_publication(fw):
     r = Receiver(fw, BTH1A2B3C4D5E6F=1)
     links(fw, (3, HOME))
-    assert named(r.poll()[1])
+    assert named(r.poll())
+
+    def switch(*args):
+        links(fw, (3, CAR))
+        fw.fn('btmeta_refresh', None)()
+        return r.files.fclose(*args)
+
+    fw.mock('fw_fclose', switch)
+    info = fw.var('fw_ctx_g_play_id3_info', C.c_char * 2716)
+    C.memmove(C.addressof(info) + O['ID3_TITLE'], b'Private\0', 8)
+    assert r.poll() is None
+    fw.mock('fw_fclose', r.files.fclose)
+    assert b'title=Q2 Pod\n' in r.poll(ms=1)
+
+
+@pytest.mark.parametrize('paused', [False, True])
+def test_skip_to_a_duplicate_queue_entry(fw, mcl, records, paused):
+    r = Receiver(fw)
+    links(fw, (3, HOME))
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/A.flac') for _ in range(2)])
+    fw.mock('mclGetPlayStatus', lambda *_: PAUSED if paused else PLAYING)
+    fw.mock('player_playtime_and_length', lambda s, t, *_: C.memmove(s, struct.pack('<i', 70), 4) and
+            C.memmove(t, struct.pack('<i', 200), 4) and 0)
+    assert named(r.poll())
+    if paused:
+        fw.fn('btmeta_seek', None, C.c_int)(42)
+        assert b'position=42000\n' in r.poll()
+    mcl.pos = 1
+    r.track_starts()
+    assert b'track=2\nposition=0\n' in r.poll()
+
+
+def test_link_change_and_rename_share_a_lock(fw, stock_status):
+    r = Receiver(fw, BTH1A2B3C4D5E6F=1)
+    links(fw, (3, HOME))
+    held, commits, locks = [], [], []
+    fw.mock('fw_pthread_mutex_lock', lambda lock, *_: locks.append(lock) or held.append(lock) or 0)
+    fw.mock('fw_pthread_mutex_unlock', lambda lock, *_: held.remove(lock) or 0)
+    fw.mock('fw_rename', lambda *args: commits.append(held[:]) or r.files.rename(*args))
+    assert named(r.poll())
+    assert not held and len(commits[0]) == 1
+    locks.clear()
     links(fw, (3, CAR))
     status_callback(fw)(3, CAR.encode(), None, None)
-    sent, record = r.poll(ms=1)
-    assert sent == [NOBODY] and not named(record)
-    assert r.poll(ms=1) == ([], None)
+    assert not held and locks == commits[0] * 2
+    assert not named(r.poll(ms=1))
+    # Two overlapping callbacks must both finish before a visible record can commit.
+    link = fw.fn('btmeta_link', None, C.c_int)
+    link(1)
+    link(1)
+    links(fw, (3, HOME))
+    link(0)
+    assert r.poll() is None
+    link(0)
+    assert named(r.poll(ms=1))
+
+
+@pytest.mark.parametrize('hidden', [True, False])
+def test_skip_while_the_previous_clock_is_still_visible(fw, mcl, records, hidden):
+    r = Receiver(fw, BTH1A2B3C4D5E6F=int(hidden))
+    links(fw, (3, CAR))
+    Queue(fw, mcl, [records.song(b'/mnt/mmc/A.flac'), records.song(b'/mnt/mmc/B.flac')])
+    sec, total = (2, 200) if hidden else (70, 200)
+    fw.mock('mclGetPlayStatus', lambda *_: PLAYING if hidden else PAUSED)
+    fw.mock('player_playtime_and_length', lambda s, t, *_: C.memmove(s, struct.pack('<i', sec), 4) and
+            C.memmove(t, struct.pack('<i', total), 4) and 0)
+    assert r.poll()
+    mcl.pos = 1
+    r.track_starts()
+    r.files.fail_rename = True
+    assert r.poll(ms=1) is None
+    r.files.fail_rename = False
+    assert b'position=0\n' in r.poll()
+    if not hidden:
+        fw.fn('btmeta_seek', None, C.c_int)(42)
+        assert b'duration=0\ntrack=2\nposition=42000\n' in r.poll()
+        sec, total = 0, 293
+        assert b'duration=293000\ntrack=2\nposition=42000\n' in r.poll()
 
 
 def bluetooth_page(fw):
@@ -187,10 +414,9 @@ def test_a_track_start_between_two_clicks_does_not_leave_the_wrong_title(fw, hid
     item = view.children[8]
     click(ui, item)
     r.track_starts()
-    assert r.sent[-1] == (SONG if hidden else NOBODY)
     click(ui, item)
-    assert r.poll(ms=1) == ([NOBODY if hidden else SONG], None)
-    assert r.poll() == ([], None)
+    assert r.poll(ms=1) is None
+    assert r.poll() is None
 
 
 def test_the_row_turns_it_on_and_off_for_the_device_connected(fw):
@@ -207,15 +433,13 @@ def test_the_row_turns_it_on_and_off_for_the_device_connected(fw):
     assert ui.text(label_of(view.children[9])) == 'Headset Button Test'
     click(ui, item)
     assert switch(item) == 'switch_on' and r.config.values[b'BTH1A2B3C4D5E6F'] == b'1'
-    sent, record = r.poll()
-    assert sent == [NOBODY] and not named(record)
+    assert not named(r.poll(ms=1))
     click(ui, item)
     assert switch(item) == 'switch_off' and r.config.values[b'BTH1A2B3C4D5E6F'] == b'0'
-    sent, record = r.poll()
-    assert sent == [SONG] and named(record)
+    assert named(r.poll(ms=1))
     fw.mock('write_int_config', lambda *_: -1)  # the switch never says more than was saved
     click(ui, item)
-    assert switch(item) == 'switch_off' and r.poll() == ([], None)
+    assert switch(item) == 'switch_off' and r.poll() is None
     links(fw)  # gone with the page still open
     fw.mock('write_int_config', write)
     click(ui, item)

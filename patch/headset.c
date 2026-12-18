@@ -10,18 +10,19 @@ extern int stock_pause_trampoline(void);
 static void headset_bt_status(int event, char *address, char *name, void *data) {
     char target[32] = { 0 };
     int status = 0;
+    btmeta_link(1);
     if (event == 3 && *(const volatile int *)bt_connectstatus == 1 && !getBtLinkStatus(address) &&
         checkPairDev(address)) {
         getBtLinkItem(getBtLinkSize() - 1, &status, target);
         if (status == 5 && !strcmp(target, (const char *)0xa51d18)) {
             addBtLinkItem(address, 3);
             updateBtLinkStatus(4, target);
-            btmeta_link_changed();
+            btmeta_link(0);
             return;
         }
     }
     ((void (*)(int, char *, char *, void *))0x4ffb80)(event, address, name, data);
-    btmeta_link_changed();
+    btmeta_link(0);
 }
 void headset_status_register(void) { btctl_device_status_callback(headset_bt_status, 0); }
 /* The connected (3) link, its MAC in mac[32]. */
@@ -436,13 +437,32 @@ void headset_command(int code) {
 }
 /* The volume key of the Bluetooth device that is connected (bt_volume.c's level for each
  * device): BTV and its address's 12 digits, "" with none. */
-void headset_volume_key(char *key) {
-    char mac[32] = { 0 };
-    *key = 0;
-    if (!bt_connected(mac) || strlen(mac) != 17) return;
+static void address_key(char *key, const char *mac) {
     memcpy(key, "BTV", 3);
     for (int i = 0; i < 6; ++i) key[3 + 2 * i] = mac[3 * i], key[4 + 2 * i] = mac[3 * i + 1];
     key[15] = 0;
+}
+void headset_volume_key(char *key) {
+    char mac[32] = { 0 };
+    *key = 0;
+    if (bt_connected(mac) && strlen(mac) == 17) address_key(key, mac);
+}
+
+/* One shared player: never choose a public receiver over a second, private one. */
+int headset_metadata_key(char *key) {
+    int found = 0;
+    for (int i = getBtLinkSize(); i-- > 0;) {
+        int status = 0;
+        char mac[32] = { 0 };
+        getBtLinkItem(i, &status, mac);
+        if (status == 5) return 0;
+        if (status != 3) continue;
+        if (found || strlen(mac) != 17) return 0;
+        address_key(key, mac);
+        key[2] = 'H';
+        found = 1;
+    }
+    return found;
 }
 /* EQ per Output's name for what plays (stock's config_bal_output and config_po_output: the jack
  * last plugged in; unplugging 4.4 mm leaves output 0, so a jack must be in to count). None, nothing

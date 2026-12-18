@@ -2,6 +2,7 @@
 
 - **2.0.6**:
   - **Library → Favourites** opens the same list as the Home shortcut. **Favourites**, **Hi-Res** and **Long Songs** are hidden by default. To show one, turn off its switch in **System settings → Display → Appearance → Hide**. Saved choices carry over.
+  - Bluetooth displays can read the current song through Now Playing browsing and follow the position after a seek.
   - The wheel reaches every row in Ratings, Long Songs, Era album lists and Edit Playlist. After a move or removal in a long playlist, Centre acts on the highlighted song.
   - Building long queues, shuffling songs and browsing folders take less work. Changing playback modes and removing tracks from a queue also use less memory.
   - Opening an artist’s **Favourites** after **Also Appears On** no longer tries to restore a track from the wrong album.

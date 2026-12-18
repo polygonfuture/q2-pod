@@ -4,7 +4,7 @@
 #include "stock.h"
 #endif
 
-/* Write the whole buffer to tmp, sync it, then rename it over path. */
+/* Write the whole buffer to tmp, sync it, then rename it over path if supplied. */
 int blob_io(const char *path, const char *tmp, void *buf, unsigned size, int write) {
     void *f = fopen(write ? tmp : path, write ? "wb" : "rb");
     if (!f) return 0;
@@ -14,7 +14,7 @@ int blob_io(const char *path, const char *tmp, void *buf, unsigned size, int wri
         if (!write) memset(buf, 0, size);
         return 0;
     }
-    return !write || !rename(tmp, path);
+    return !write || !path || !rename(tmp, path);
 }
 
 /* A table kept whole in path (play counts, saved places, ratings) read into buf: 1 with what the
